@@ -1,0 +1,1558 @@
+        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u        u    ,
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    dH                 console.log('Database setup complete. Admin seeded.');
+    process.exit(0);
+  } catch (error) {
+    console.error('Database setup failed:', error);
+    process.exit(1);
+  }
+}
+
+init();
+EOF
+cat > backend/src/middleware/auth.js <<'EOF'
+const jwt = require('jsonwebtoken');
+
+function verifyAdmin(req, res, next) {
+  const authorization = req.headers.authorization || '';
+  if (!authorization.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const token = authorization.replace('Bearer ', '');
+
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    if (payload.role !== 'admin') {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    req.admin = payload;
+    next();
+  } catch (error) {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+module.exports = { verifyAdmin };
+EOF
+cat > backend/src/routes/auth.js <<'EOF'
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+const pool = require('../db/pool');
+
+const router = express.Router();
+
+router.post('/login', async (req, res) => {
+  const { username, password } = req.body;
+
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Username and password are required.' });
+  }
+
+  try {
+    const result = await pool.query('SELECT id, username, password_hash FROM admins WHERE username = $1', [username.trim()]);
+
+    if (result.rowCount === 0) {
+      return res.status(401).json({ error: 'Invalid credentials.' });
+    }
+
+    const admin = result.rows[0];
+    const isValid = await bcrypt.compare(password, admin.password_hash);
+    if (!isValid) {
+      return res.status(401).json({ error: 'Invalid credentials.' });
+    }
+
+    const token = jwt.sign({ role: 'admin', username: admin.username, id: admin.id }, process.env.JWT_SECRET, {
+      expiresIn: '2h'
+    });
+
+    res.json({ token, expiresIn: 7200 });
+  } catch (error) {
+    console.error('Auth login failed:', error);
+    res.status(500).json({ error: 'Unable to authenticate admin.' });
+  }
+});
+
+module.exports = router;
+EOF
+cat > backend/src/routes/enquiries.js <<'EOF'
+const express = require('express');
+const pool = require('../db/pool');
+const { verifyAdmin } = require('../middleware/auth');
+
+const router = express.Router();
+
+router.post('/', async (req, res) => {
+  const { name, email, phone, company, country, job_title, job_details } = req.body;
+
+  if (!name || !email || !phone || !company || !country || !job_title || !job_details) {
+    return res.status(400).json({ error: 'All enquiry fields are required.' });
+  }
+
+  try {
+    const result = await pool.query(
+      `INSERT INTO enquiries (name, email, phone, company, country, job_title, job_details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, name, email, phone, company, country, job_title, job_details, status, created_at`,
+      [name.trim(), email.trim(), phone.trim(), company.trim(), country.trim(), job_title.trim(), job_details.trim()]
+    );
+
+    res.status(201).json({ enquiry: result.rows[0] });
+  } catch (error) {
+    console.error('Enquiry save failed:', error);
+    res.status(500).json({ error: 'Unable to save enquiry.' });
+  }
+});
+
+router.get('/', verifyAdmin, async (req, res) => {
+  const page = parseInt(req.query.page, 10) || 1;
+  const limit = parseInt(req.query.limit, 10) || 12;
+  const statusFilter = req.query.status;
+  const offset = (page - 1) * limit;
+
+  try {
+    const values = [];
+    let filterSql = '';
+
+    if (statusFilter) {
+      values.push(statusFilter);
+      filterSql = 'WHERE status = $1';
+    }
+
+    const countResult = await pool.query(`SELECT COUNT(*) AS total FROM enquiries ${filterSql}`, values);
+    const total = Number(countResult.rows[0].total);
+    const totalPages = Math.ceil(total / limit);
+
+    if (statusFilter) {
+      values.push(limit, offset);
+    } else {
+      values.push(limit, offset);
+    }
+
+    const enquiries = await pool.query(
+      `SELECT id, name, email, phone, company, country, job_title, job_details, status, created_at
+       FROM enquiries ${filterSql} ORDER BY created_at DESC LIMIT $${values.length - 1} OFFSET $${values.length}`,
+      values
+    );
+
+    res.json({ items: enquiries.rows, page, total, totalPages });
+  } catch (error) {
+    console.error('Enquiries load failed:', error);
+    res.status(500).json({ error: 'Unable to load enquiries.' });
+  }
+});
+
+router.patch('/:id/status', verifyAdmin, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const { status } = req.body;
+  const allowed = ['new', 'in-progress', 'resolved', 'archived'];
+
+  if (!allowed.includes(status)) {
+    return res.status(400).json({ error: 'Invalid status provided.' });
+  }
+
+  try {
+    const result = await pool.query(
+      'UPDATE enquiries SET status = $1 WHERE id = $2 RETURNING id, status',
+      [status, id]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'Enquiry not found.' });
+    }
+
+    res.json({ enquiry: result.rows[0] });
+  } catch (error) {
+    console.error('Status update failed:', error);
+    res.status(500).json({ error: 'Unable to update enquiry status.' });
+  }
+});
+
+router.delete('/:id', verifyAdmin, async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+
+  try {
+    const result = await pool.query('DELETE FROM enquiries WHERE id = $1', [id]);
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'Enquiry not found.' });
+    }
+    res.json({ deleted: true });
+  } catch (error) {
+    console.error('Enquiry delete failed:', error);
+    res.status(500).json({ error: 'Unable to delete enquiry.' });
+  }
+});
+
+module.exports = router;
+EOF
+cat > backend/src/server.js <<'EOF'
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const authRoutes = require('./routes/auth');
+const enquiriesRoutes = require('./routes/enquiries');
+
+const app = express();
+const PORT = process.env.PORT || 4000;
+const allowedOrigins = [process.env.FRONTEND_URL || 'http://localhost:3000'];
+
+app.use(cors({ origin: allowedOrigins }));
+app.use(express.json());
+
+app.get('/api/health', (req, res) => {
+  res.json({ status: 'ok' });
+});
+
+app.use('/api/auth', authRoutes);
+app.use('/api/enquiries', enquiriesRoutes);
+
+app.use((req, res) => {
+  res.status(404).json({ error: 'Route not found.' });
+});
+
+app.listen(PORT, () => {
+  console.log(`Backend running on http://localhost:${PORT}`);
+});
+EOF
+cat > frontend/package.json <<'EOF'
+{
+  "name": "ai-solutions-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "dependencies": {
+    "autoprefixer": "^10.4.19",
+    "next": "14.2.5",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tailwindcss": "^3.4.4"
+  },
+  "devDependencies": {
+    "postcss": "^8.4.36"
+  }
+}
+EOF
+cat > frontend/next.config.js <<'EOF'
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  reactStrictMode: true
+};
+
+module.exports = nextConfig;
+EOF
+cat > frontend/tailwind.config.js <<'EOF'
+module.exports = {
+  content: ['./src/**/*.{js,jsx}'],
+  theme: {
+    extend: {
+      colors: {
+        background: '#0a0a14',
+        surface: '#0f0f23',
+        accent: '#00e5ff',
+        brand: '#5c5cf0',
+        gold: '#f0c040',
+        muted: '#8888aa'
+      },
+      boxShadow: {
+        glow: '0 0 40px rgba(0, 229, 255, 0.12)',
+        glass: '0 24px 80px rgba(0, 0, 0, 0.25)'
+      },
+      backgroundImage: {
+        'hero-ring': 'radial-gradient(circle at top right, rgba(0,229,255,0.16), transparent 30%), radial-gradient(circle at bottom left, rgba(92,92,240,0.14), transparent 26%)'
+      },
+      fontFamily: {
+        display: ['Syne', 'sans-serif'],
+        body: ['Space Grotesk', 'sans-serif'],
+        mono: ['JetBrains Mono', 'monospace']
+      }
+    }
+  },
+  plugins: []
+};
+EOF
+cat > frontend/postcss.config.js <<'EOF'
+module.exports = {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {}
+  }
+};
+EOF
+cat > frontend/.env.local <<'EOF'
+NEXT_PUBLIC_API_URL=http://localhost:4000
+EOF
+cat > frontend/src/styles/globals.css <<'EOF'
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@400;500;600;700;800&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --bg-primary: #0a0a14;
+  --bg-surface: rgba(15, 15, 35, 0.95);
+  --border-glass: rgba(255, 255, 255, 0.08);
+  --accent-cyan: #00e5ff;
+  --accent-purple: #5c5cf0;
+  --accent-gold: #f0c040;
+  --text-primary: #f0f0ff;
+  --text-muted: #8888aa;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: radial-gradient(circle at top left, rgba(0, 229, 255, 0.10), transparent 24%),
+    radial-gradient(circle at bottom right, rgba(92, 92, 240, 0.10), transparent 20%),
+    linear-gradient(180deg, #090a13 0%, #06070f 100%);
+  color: var(--text-primary);
+  font-family: 'Space Grotesk', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+::selection {
+  background: rgba(0, 229, 255, 0.28);
+  color: #ffffff;
+}
+
+.bg-glass {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-glass);
+  backdrop-filter: blur(12px);
+}
+
+.text-gradient {
+  background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple), var(--accent-gold));
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, var(--accent-purple), var(--accent-cyan));
+  color: #050614;
+}
+
+.btn-primary:hover {
+  background: linear-gradient(135deg, var(--accent-cyan), var(--accent-purple));
+}
+
+.btn-secondary {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.card-glass {
+  @apply bg-glass rounded-[2rem] border border-white/10 shadow-glow;
+}
+
+.section-title {
+  font-family: 'Syne', sans-serif;
+}
+
+.navbar-blur {
+  backdrop-filter: blur(18px);
+  background: rgba(8, 10, 24, 0.90);
+}
+
+.footer-glow {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0), rgba(10, 10, 20, 0.95));
+}
+
+.chatbot-card {
+  background: rgba(6, 8, 22, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(16px);
+}
+
+.input-frost {
+  @apply bg-[#0f1224] border border-white/10 text-white placeholder:text-muted rounded-3xl px-4 py-3 w-full;
+}
+
+textarea.input-frost {
+  min-height: 160px;
+}
+
+@media (max-width: 768px) {
+  .card-glass {
+    border-radius: 1.5rem;
+  }
+}
+EOF
+cat > frontend/src/lib/data.js <<'EOF'
+export const companyName = 'AI-Solutions';
+export const companyTagline = 'Sunderland AI software for business leaders and operations teams.';
+
+export const stats = [
+  { value: '50+', label: 'projects delivered' },
+  { value: '6', label: 'industries served' },
+  { value: '94%', label: 'client satisfaction' }
+];
+
+export const services = [
+  {
+    id: 'virtual-assistants',
+    icon: '🤖',
+    title: 'AI Virtual Assistants',
+    tagline: 'Smart helpers for every workflow.',
+    description: 'Build conversational agents and digital assistants that streamline customer support, sales, and internal operations with natural language understanding and customised business logic.',
+    features: ['Live support workflows', 'Intent recognition', 'CRM integration', 'Voice-enabled UI', 'Automated escalations']
+  },
+  {
+    id: 'rapid-prototyping',
+    icon: '⚡',
+    title: 'Rapid Prototyping',
+    tagline: 'From idea to demo in weeks.',
+    description: 'Accelerate product discovery with interactive prototypes, user journeys, data flows and actionable dashboards that bring AI concepts to life fast.',
+    features: ['Clickable prototypes', 'Data validation', 'UX-led design', 'Business case proof', 'Stakeholder demos']
+  },
+  {
+    id: 'process-automation',
+    icon: '🔧',
+    title: 'Process Automation',
+    tagline: 'Automate repetitive business tasks.',
+    description: 'Replace manual handoffs with intelligent automation that connects systems, routes approvals and reduces errors in finance, operations and customer teams.',
+    features: ['Workflow orchestration', 'Document parsing', 'API connectors', 'Exception handling', 'Audit-ready logs']
+  },
+  {
+    id: 'data-intelligence',
+    icon: '📊',
+    title: 'Data Intelligence',
+    tagline: 'Insights from all your business data.',
+    description: 'Turn raw data into clear dashboards, predictive signals and operational intelligence using analytics, model pipelines and data engineering best practices.',
+    features: ['Custom dashboards', 'Predictive signals', 'Data cleansing', 'KPI monitoring', 'Trend analysis']
+  },
+  {
+    id: 'nlp-solutions',
+    icon: '🧠',
+    title: 'NLP Solutions',
+    tagline: 'Language understanding at scale.',
+    description: 'Create search, summarisation, classification and sentiment systems that transform unstructured text into business-ready actions and recommendations.',
+    features: ['Text summarisation', 'Semantic search', 'Sentiment analysis', 'Document classification', 'Auto tagging']
+  },
+  {
+    id: 'cloud-ai',
+    icon: '☁️',
+    title: 'Cloud AI Integration',
+    tagline: 'Connect AI to cloud systems securely.',
+    description: 'Deploy scalable AI workflows on cloud infrastructure, integrate with existing data platforms and enforce security controls for enterprise-ready solutions.',
+    features: ['Cloud deployment', 'Secure APIs', 'Data pipelines', 'Scaling architecture', 'Monitoring & alerts']
+  }
+];
+
+export const reviews = [
+  { name: 'Leah Martin', role: 'CTO', company: 'North Sea Energy', message: 'AI-Solutions helped us move from concept to live automation in under eight weeks.', rating: 5 },
+  { name: 'Mark Taylor', role: 'Operations Director', company: 'Nimbus Logistics', message: 'The assistant cut our support response time by 42%.', rating: 5 },
+  { name: 'Zara Khan', role: 'Founder', company: 'BrightRetail', message: 'They made our data actionable with simple dashboards and real ROI metrics.', rating: 5 },
+  { name: 'Priya Singh', role: 'Head of Product', company: 'Furnace Tech', message: 'The prototype matched our vision and accelerated investor buy-in dramatically.', rating: 5 },
+  { name: 'Noah Baker', role: 'COO', company: 'Apex Manufacturing', message: 'Strong delivery, transparent communication and a product that actually works.', rating: 5 },
+  { name: 'Emma Shaw', role: 'Business Owner', company: 'Pulse Enterprise', message: 'The AI team delivered exactly what we needed for our operations team.', rating: 5 }
+];
+
+export const articles = [
+  { id: 1, category: 'Strategy', title: 'How AI assistants boost productivity in 2026', excerpt: 'Learn how intelligent assistants are helping business leaders deliver faster decisions and stronger customer experiences.', date: 'May 1, 2026', readTime: '5 min read' },
+  { id: 2, category: 'Data', title: 'Turning data into action for operations teams', excerpt: 'Practical steps for converting raw metrics into workflows that drive growth.', date: 'April 24, 2026', readTime: '4 min read' },
+  { id: 3, category: 'Automation', title: 'Workflow automation that reduces business friction', excerpt: 'Discover the automation patterns that remove manual bottlenecks and keep teams moving.', date: 'April 15, 2026', readTime: '4 min read' },
+  { id: 4, category: 'Cloud', title: 'Secure cloud AI for modern UK businesses', excerpt: 'A guide to building trusted AI services on cloud infrastructure with data governance in mind.', date: 'March 30, 2026', readTime: '6 min read' }
+];
+
+export const projects = [
+  { id: 1, client: 'Meridian Finance', industry: 'Financial services', outcome: '33% faster loan approvals', description: 'Built an AI assistant and automation engine to reduce loan review time and improve compliance tracking.', tags: ['AI assistants', 'Automation', 'PostgreSQL'] },
+  { id: 2, client: 'Harbor Retail', industry: 'Retail', outcome: '21% uplift in repeat sales', description: 'Delivered customer behaviour insights and a promotional assistant that personalises offers in real time.', tags: ['NLP', 'Data intelligence', 'Cloud integration'] },
+  { id: 3, client: 'Metro Health', industry: 'Healthcare', outcome: '15% reduction in admin overhead', description: 'Created an intelligent form processor and workflow automation for patient referrals.', tags: ['Process automation', 'Security', 'Analytics'] },
+  { id: 4, client: 'Apex Logistics', industry: 'Logistics', outcome: '42% inventory accuracy improvement', description: 'Developed a decision intelligence dashboard that monitors stock, shipments and demand signals.', tags: ['Analytics', 'Predictive AI', 'Operations'] }
+];
+
+export const galleryItems = Array.from({ length: 9 }, (_, index) => ({
+  id: index + 1,
+  emoji: ['🤖', '⚡', '📊', '🧠', '☁️', '🔧', '🚀', '💡', '📈'][index],
+  title: ['Virtual Assistants', 'Rapid Prototypes', 'Data Signals', 'NLP Insights', 'Cloud Flows', 'Process Bots', 'Launch Events', 'Strategy Design', 'Growth Labs'][index]
+}));
+
+export const events = {
+  upcoming: [
+    { title: 'AI Strategy Roundtable', date: 'June 12, 2026', location: 'Sunderland Innovation Hub' },
+    { title: 'Automation in Operations', date: 'July 8, 2026', location: 'Newcastle Business Centre' },
+    { title: 'Cloud AI Workshop', date: 'August 19, 2026', location: 'Birmingham Digital Loft' }
+  ],
+  past: [
+    { title: 'Virtual Assistant Launch', date: 'April 18, 2026', note: 'Delivered a live assistant for a regional retail chain.' },
+    { title: 'Data Intelligence Sprint', date: 'March 10, 2026', note: 'Executed a rapid analytics pilot for manufacturing operations.' },
+    { title: 'NLP Proof of Concept', date: 'February 24, 2026', note: 'Built document summarisation for a professional services team.' }
+  ]
+};
+
+export const industries = ['Finance', 'Retail', 'Healthcare', 'Logistics', 'Manufacturing', 'Technology'];
+EOF
+cat > frontend/src/lib/api.js <<'EOF'
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000';
+
+export async function loginAdmin(username, password) {
+  const response = await fetch(`${API_BASE}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password })
+  });
+  return response.json();
+}
+
+export async function submitEnquiry(form) {
+  const response = await fetch(`${API_BASE}/api/enquiries`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(form)
+  });
+  return response.json();
+}
+
+export async function fetchEnquiries(token, page = 1, status) {
+  const params = new URLSearchParams({ page: String(page), limit: '12' });
+  if (status) params.append('status', status);
+  const response = await fetch(`${API_BASE}/api/enquiries?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  return response.json();
+}
+
+export async function updateEnquiryStatus(id, status, token) {
+  const response = await fetch(`${API_BASE}/api/enquiries/${id}/status`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ status })
+  });
+  return response.json();
+}
+
+export async function deleteEnquiry(id, token) {
+  const response = await fetch(`${API_BASE}/api/enquiries/${id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  return response.json();
+}
+EOF
+cat > frontend/src/app/layout.js <<'EOF'
+import '../styles/globals.css';
+import Navbar from '../components/Navbar';
+import Footer from '../components/Footer';
+import Chatbot from '../components/Chatbot';
+
+export const metadata = {
+  title: 'AI-Solutions | Sunderland AI software for business',
+  description: 'AI-Solutions delivers AI-powered software and automation for business owners, CTOs and operations managers.'
+};
+
+export default function RootLayout({ children }) {
+  return (
+    <html lang="en">
+      <body>
+        <div className="min-h-screen flex flex-col bg-background text-white">
+          <Navbar />
+          <main className="flex-1">{children}</main>
+          <Footer />
+          <Chatbot />
+        </div>
+      </body>
+    </html>
+  );
+}
+EOF
+cat > frontend/src/components/Navbar.jsx <<'EOF'
+'use client';
+
+import Link from 'next/link';
+import { useState } from 'react';
+
+const links = [
+  { href: '/', label: 'Home' },
+  { href: '/services', label: 'Services' },
+  { href: '/projects', label: 'Projects' },
+  { href: '/articles', label: 'Articles' },
+  { href: '/gallery', label: 'Gallery' },
+  { href: '/contact', label: 'Contact' }
+];
+
+export default function Navbar() {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <header className="navbar-blur sticky top-0 z-50 border-b border-white/10 shadow-glow">
+      <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+        <Link href="/" className="text-xl font-semibold text-white">
+          <span className="text-gradient">AI-Solutions</span>
+        </Link>
+
+        <nav className="hidden items-center gap-6 md:flex">
+          {links.map((item) => (
+            <Link key={item.href} href={item.href} className="text-sm text-muted hover:text-white">
+              {item.label}
+            </Link>
+          ))}
+          <Link href="/admin/login" className="rounded-full bg-gradient-to-r from-brand to-cyan px-4 py-2 text-sm font-semibold text-slate-950 shadow-glow">
+            Admin Login
+          </Link>
+        </nav>
+
+        <button onClick={() => setOpen(!open)} className="inline-flex items-center rounded-full border border-white/10 bg-white/5 px-3 py-2 text-sm text-white md:hidden">
+          {open ? 'Close' : 'Menu'}
+        </button>
+      </div>
+
+      {open ? (
+        <div className="border-t border-white/10 bg-[#08152f] px-6 py-4 md:hidden">
+          <div className="flex flex-col gap-3">
+            {links.map((item) => (
+              <Link key={item.href} href={item.href} className="text-base text-muted hover:text-white" onClick={() => setOpen(false)}>
+                {item.label}
+              </Link>
+            ))}
+            <Link href="/admin/login" className="rounded-full bg-gradient-to-r from-brand to-cyan px-4 py-2 text-sm font-semibold text-slate-950 text-center">
+              Admin Login
+            </Link>
+          </div>
+        </div>
+      ) : null}
+    </header>
+  );
+}
+EOF
+cat > frontend/src/components/Footer.jsx <<'EOF'
+export default function Footer() {
+  return (
+    <footer className="footer-glow border-t border-white/10 py-8 text-sm text-muted">
+      <div className="mx-auto flex max-w-7xl flex-col gap-4 px-6 md:flex-row md:items-center md:justify-between">
+        <div>
+          <p className="font-semibold text-white">AI-Solutions</p>
+          <p>Built for Sunderland businesses, by Sunderland AI experts.</p>
+        </div>
+        <div className="flex flex-wrap gap-4">
+          <a href="/services" className="hover:text-white">Services</a>
+          <a href="/projects" className="hover:text-white">Projects</a>
+          <a href="/contact" className="hover:text-white">Contact</a>
+        </div>
+      </div>
+    </footer>
+  );
+}
+EOF
+cat > frontend/src/components/Chatbot.jsx <<'EOF'
+'use client';
+
+import { useState } from 'react';
+
+const defaultMessages = [
+  { from: 'bot', text: 'Hi, I’m Aria, your AI assistant. How can I help today?' }
+];
+
+const quickReplies = [
+  'Tell me about services',
+  'How can I contact you?',
+  'Where are you based?',
+  'Show me pricing'
+];
+
+const ruleResponses = {
+  hello: 'Hello there! We build AI software for business owners, CTOs, and operations teams in Sunderland.',
+  hi: 'Hi! I’m Aria. I can help with services, contact info, and next steps for your project.',
+  services: 'We offer AI Virtual Assistants, Rapid Prototyping, Process Automation, Data Intelligence, NLP Solutions, and Cloud AI Integration.',
+  pricing: 'Project pricing starts with a discovery call. Visit the contact page to request a tailored quote.',
+  location: 'We are based in Sunderland, UK, delivering AI solutions across the UK and international markets.',
+  contact: 'You can reach us via the contact form or by visiting /contact for human handoff.'
+};
+
+export default function Chatbot() {
+  const [open, setOpen] = useState(false);
+  const [messages, setMessages] = useState(defaultMessages);
+  const [input, setInput] = useState('');
+  const [typing, setTyping] = useState(false);
+
+  const sendMessage = (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setMessages((current) => [...current, { from: 'user', text: trimmed }]);
+    setInput('');
+    setTyping(true);
+
+    setTimeout(() => {
+      const query = trimmed.toLowerCase();
+      const match = Object.keys(ruleResponses).find((key) => query.includes(key));
+      const reply = ruleResponses[match] || 'I’m happy to help. If you want to speak to a human, head to /contact.';
+      setMessages((current) => [...current, { from: 'bot', text: reply }]);
+      setTyping(false);
+    }, 700);
+  };
+
+  return (
+    <div className="fixed bottom-6 right-6 z-50 flex flex-col items-end gap-3">
+      {open ? (
+        <div className="chatbot-card w-80 overflow-hidden rounded-3xl border border-white/10 shadow-glow">
+          <div className="flex items-center justify-between bg-[#10142d] px-4 py-3">
+            <div className="flex items-center gap-3">
+              <div className="h-11 w-11 rounded-2xl bg-gradient-to-br from-cyan-400 to-purple-500 p-2 text-center text-lg">A</div>
+              <div>
+                <p className="font-semibold text-white">Aria</p>
+                <p className="text-xs text-muted">Online assistant</p>
+              </div>
+            </div>
+            <button onClick={() => setOpen(false)} className="text-muted hover:text-white">✕</button>
+          </div>
+          <div className="flex max-h-72 flex-col gap-3 overflow-y-auto px-4 py-4">
+            {messages.map((message, index) => (
+              <div key={index} className={`flex ${message.from === 'user' ? 'justify-end' : 'justify-start'}`}>
+                <div className={`max-w-[75%] rounded-3xl px-4 py-3 ${message.from === 'user' ? 'bg-gradient-to-r from-brand to-cyan text-slate-950' : 'bg-white/5 text-white'}`}>
+                  {message.text}
+                </div>
+              </div>
+            ))}
+            {typing ? <div className="text-sm text-muted">Aria is typing...</div> : null}
+          </div>
+          <div className="space-y-2 border-t border-white/10 px-4 py-4">
+            <div className="flex flex-wrap gap-2">
+              {quickReplies.map((reply) => (
+                <button key={reply} onClick={() => sendMessage(reply)} className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-white hover:bg-white/10">
+                  {reply}
+                </button>
+              ))}
+            </div>
+            <div className="flex gap-2">
+              <input value={input} onChange={(event) => setInput(event.target.value)} className="input-frost" placeholder="Ask Aria..." />
+              <button onClick={() => sendMessage(input)} className="btn-primary rounded-full px-4 py-3 text-sm font-semibold">
+                Send
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      <button onClick={() => setOpen((prev) => !prev)} className="flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-brand to-cyan text-2xl shadow-glow" aria-label="Open chat">
+        💬
+      </button>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/page.js <<'EOF'
+import Link from 'next/link';
+import { stats, services, reviews, articles, industries, companyName } from '../lib/data';
+
+export default function HomePage() {
+  return (
+    <div className="space-y-20 px-6 py-10 lg:px-12">
+      <section className="relative overflow-hidden rounded-[2rem] bg-[#090b17] p-8 shadow-glow md:p-12">
+        <div className="absolute inset-0 bg-hero-ring opacity-80" />
+        <div className="relative grid gap-8 lg:grid-cols-[1.3fr_1fr]">
+          <div className="space-y-6">
+            <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Sunderland AI software</p>
+            <h1 className="max-w-3xl text-4xl font-semibold leading-tight text-white md:text-5xl">
+              AI software for business owners, CTOs and operations teams.
+            </h1>
+            <p className="max-w-2xl text-base text-muted md:text-lg">
+              {companyName} delivers AI Virtual Assistants, Rapid Prototyping, Process Automation, Data Intelligence, NLP solutions, and Cloud AI integration for modern organisations.
+            </p>
+            <div className="flex flex-wrap gap-4">
+              <Link href="/contact" className="btn-primary rounded-full px-6 py-3 text-sm font-semibold">
+                Book a consultation
+              </Link>
+              <Link href="/services" className="btn-secondary rounded-full px-6 py-3 text-sm font-semibold">
+                Explore services
+              </Link>
+            </div>
+          </div>
+          <div className="rounded-[2rem] border border-white/10 bg-glass p-8 shadow-glow">
+            <p className="text-sm uppercase tracking-[0.32em] text-gold">Trusted by Sunderland teams</p>
+            <div className="mt-6 grid gap-4">
+              {stats.map((item) => (
+                <div key={item.label} className="rounded-3xl border border-white/10 bg-[#0e1228] p-6">
+                  <p className="text-3xl font-semibold text-white">{item.value}</p>
+                  <p className="mt-2 text-sm uppercase tracking-[0.2em] text-muted">{item.label}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="space-y-8">
+        <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          <div>
+            <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">What we deliver</p>
+            <h2 className="mt-2 text-3xl font-semibold text-white">AI services designed for business impact.</h2>
+          </div>
+          <div className="flex flex-wrap gap-3 text-sm text-muted">
+            {industries.map((industry) => (
+              <span key={industry} className="rounded-full border border-white/10 bg-white/5 px-4 py-2">
+                {industry}
+              </span>
+            ))}
+          </div>
+        </div>
+        <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+          {services.map((item) => (
+            <article key={item.id} className="card-glass p-6">
+              <div className="mb-4 inline-flex h-12 w-12 items-center justify-center rounded-3xl bg-[#070a1c] text-2xl">
+                {item.icon}
+              </div>
+              <h3 className="text-xl font-semibold text-white">{item.title}</h3>
+              <p className="mt-3 text-muted">{item.tagline}</p>
+              <p className="mt-4 text-sm leading-7 text-slate-200">{item.description}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="space-y-8">
+        <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          <div>
+            <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Client feedback</p>
+            <h2 className="text-3xl font-semibold text-white">Trusted by growing teams.</h2>
+          </div>
+          <Link href="/projects" className="btn-secondary rounded-full px-5 py-3 text-sm font-semibold">
+            View case studies
+          </Link>
+        </div>
+        <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
+          {reviews.map((item) => (
+            <div key={item.name} className="card-glass p-6">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <p className="font-semibold text-white">{item.name}</p>
+                  <p className="text-sm text-muted">{item.role}, {item.company}</p>
+                </div>
+                <div className="flex gap-1 text-gold">{'★'.repeat(item.rating)}</div>
+              </div>
+              <p className="mt-4 text-sm leading-7 text-slate-200">"{item.message}"</p>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="rounded-[2rem] border border-white/10 bg-glass p-8 shadow-glow md:p-12">
+        <div className="grid gap-8 lg:grid-cols-[1.5fr_1.1fr] lg:items-center">
+          <div>
+            <p className="text-sm uppercase tracking-[0.32em] text-gold">Insights and momentum</p>
+            <h2 className="mt-4 text-3xl font-semibold text-white">Stay ahead with smart AI strategy and real outcomes.</h2>
+            <p className="mt-4 max-w-xl text-muted">Discover how AI-Solutions turns business challenges into elegant software, automation and insight platforms built for growth.</p>
+          </div>
+          <div className="grid gap-4">
+            {articles.slice(0, 2).map((article) => (
+              <div key={article.id} className="rounded-3xl border border-white/10 bg-[#071028] p-6">
+                <span className="text-xs uppercase tracking-[0.3em] text-cyan-300">{article.category}</span>
+                <h3 className="mt-3 text-xl font-semibold text-white">{article.title}</h3>
+                <p className="mt-3 text-sm text-muted">{article.excerpt}</p>
+                <div className="mt-4 flex items-center justify-between text-xs text-muted">
+                  <span>{article.date}</span>
+                  <span>{article.readTime}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/services/page.js <<'EOF'
+import Link from 'next/link';
+import { services } from '../../lib/data';
+
+export default function ServicesPage() {
+  return (
+    <div className="space-y-16 px-6 py-10 lg:px-12">
+      <section className="space-y-4">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Our services</p>
+        <h1 className="text-4xl font-semibold text-white">AI services crafted for business transformation.</h1>
+        <p className="max-w-3xl text-muted">Each service is designed to deliver tangible outcomes for operations, product and customer experience teams.</p>
+      </section>
+
+      <div className="space-y-14">
+        {services.map((item, index) => (
+          <article key={item.id} className="card-glass overflow-hidden p-8 shadow-glow md:p-10">
+            <div className={`grid gap-8 ${index % 2 === 0 ? 'md:grid-cols-[0.9fr_1.1fr]' : 'md:grid-cols-[1.1fr_0.9fr]'} items-center`}>
+              <div>
+                <div className="mb-4 inline-flex h-14 w-14 items-center justify-center rounded-3xl bg-[#070a1c] text-3xl">
+                  {item.icon}
+                </div>
+                <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">{item.tagline}</p>
+                <h2 className="mt-4 text-3xl font-semibold text-white">{item.title}</h2>
+                <p className="mt-4 text-muted">{item.description}</p>
+                <ul className="mt-6 space-y-3 text-sm text-slate-200">
+                  {item.features.map((feature) => (
+                    <li key={feature} className="flex items-start gap-3">
+                      <span className="mt-1 inline-flex h-7 w-7 items-center justify-center rounded-full bg-cyan-500/15 text-cyan-100">✓</span>
+                      <span>{feature}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="rounded-[2rem] border border-white/10 bg-[#08112c] p-8 text-center">
+                <div className="inline-flex h-16 w-16 items-center justify-center rounded-3xl bg-[#09122f] text-4xl">{item.icon}</div>
+                <p className="mt-6 text-sm uppercase tracking-[0.28em] text-gold">Book a discovery</p>
+                <h3 className="mt-3 text-2xl font-semibold text-white">Talk to our team</h3>
+                <p className="mt-4 text-muted">We tailor every project to your sector and business model.</p>
+                <Link href="/contact" className="mt-8 inline-flex rounded-full bg-gradient-to-r from-brand to-cyan px-6 py-3 font-semibold text-slate-950">
+                  Enquire now
+                </Link>
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/projects/page.js <<'EOF'
+import { projects, reviews } from '../../lib/data';
+
+export default function ProjectsPage() {
+  return (
+    <div className="space-y-16 px-6 py-10 lg:px-12">
+      <section className="space-y-4">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Case studies</p>
+        <h1 className="text-4xl font-semibold text-white">Real outcomes from Sunderland AI projects.</h1>
+        <p className="max-w-3xl text-muted">Discover how we help businesses achieve efficiency, accuracy and growth through AI-powered software.</p>
+      </section>
+
+      <div className="grid gap-8 lg:grid-cols-2">
+        {projects.map((project) => (
+          <article key={project.id} className="card-glass p-8 shadow-glow">
+            <div className="flex items-center justify-between gap-4">
+              <span className="rounded-full border border-white/10 bg-white/5 px-4 py-2 text-xs uppercase tracking-[0.28em] text-cyan-300">{project.industry}</span>
+              <span className="rounded-full bg-[#09122f] px-4 py-2 text-xs text-gold">{project.outcome}</span>
+            </div>
+            <h2 className="mt-6 text-2xl font-semibold text-white">{project.client}</h2>
+            <p className="mt-4 text-muted">{project.description}</p>
+            <div className="mt-6 flex flex-wrap gap-3">
+              {project.tags.map((tag) => (
+                <span key={tag} className="rounded-full border border-white/10 bg-white/5 px-4 py-2 text-xs uppercase tracking-[0.2em] text-muted">
+                  {tag}
+                </span>
+              ))}
+            </div>
+          </article>
+        ))}
+      </div>
+
+      <section className="space-y-8">
+        <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+          <div>
+            <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Customer reviews</p>
+            <h2 className="text-3xl font-semibold text-white">Six trusted reviews from project partners.</h2>
+          </div>
+        </div>
+        <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+          {reviews.map((item) => (
+            <div key={item.name} className="card-glass p-6">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <p className="font-semibold text-white">{item.name}</p>
+                  <p className="text-sm text-muted">{item.role}, {item.company}</p>
+                </div>
+                <div className="flex gap-1 text-gold">{'★'.repeat(item.rating)}</div>
+              </div>
+              <p className="mt-4 text-sm leading-7 text-slate-200">{item.message}</p>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/articles/page.js <<'EOF'
+import { articles } from '../../lib/data';
+
+export default function ArticlesPage() {
+  return (
+    <div className="space-y-16 px-6 py-10 lg:px-12">
+      <section className="space-y-4">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Insights</p>
+        <h1 className="text-4xl font-semibold text-white">Thought leadership for AI-driven business change.</h1>
+        <p className="max-w-3xl text-muted">Read the latest strategies on AI adoption, data intelligence and automation for UK companies.</p>
+      </section>
+
+      <section className="grid gap-6 xl:grid-cols-[1.4fr_0.8fr]">
+        <article className="card-glass p-10 shadow-glow">
+          <span className="text-xs uppercase tracking-[0.32em] text-gold">Featured</span>
+          <h2 className="mt-4 text-4xl font-semibold text-white">How AI assistants boost productivity in 2026.</h2>
+          <p className="mt-6 text-muted">Explore how intelligent assistants are helping business leaders make faster decisions and deliver better customer experiences.</p>
+          <div className="mt-8 flex flex-wrap items-center gap-4 text-sm text-muted">
+            <span>May 1, 2026</span>
+            <span>•</span>
+            <span>5 min read</span>
+          </div>
+        </article>
+
+        <div className="space-y-6">
+          {articles.slice(1).map((article) => (
+            <article key={article.id} className="card-glass rounded-[2rem] p-6 shadow-glow">
+              <span className="text-xs uppercase tracking-[0.28em] text-cyan-300">{article.category}</span>
+              <h3 className="mt-3 text-2xl font-semibold text-white">{article.title}</h3>
+              <p className="mt-4 text-sm text-muted">{article.excerpt}</p>
+              <div className="mt-5 flex items-center justify-between text-xs text-muted">
+                <span>{article.date}</span>
+                <span>{article.readTime}</span>
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section className="rounded-[2rem] border border-white/10 bg-glass p-8 shadow-glow md:p-10">
+        <div className="grid gap-6 lg:grid-cols-[1fr_0.8fr] lg:items-center">
+          <div>
+            <p className="text-sm uppercase tracking-[0.32em] text-gold">Newsletter</p>
+            <h2 className="mt-4 text-3xl font-semibold text-white">Get AI insights delivered weekly.</h2>
+            <p className="mt-3 max-w-xl text-muted">Subscribe for updates on automation, data intelligence and production-ready AI solutions.</p>
+          </div>
+          <form className="flex flex-col gap-4 rounded-[2rem] border border-white/10 bg-[#08112c] p-6">
+            <input type="email" placeholder="Email address" className="input-frost" />
+            <button type="button" className="btn-primary rounded-full px-6 py-3 text-sm font-semibold text-slate-950">
+              Subscribe now
+            </button>
+          </form>
+        </div>
+      </section>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/gallery/page.js <<'EOF'
+import { galleryItems, events } from '../../lib/data';
+
+export default function GalleryPage() {
+  return (
+    <div className="space-y-16 px-6 py-10 lg:px-12">
+      <section className="space-y-4">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Gallery</p>
+        <h1 className="text-4xl font-semibold text-white">Visual stories from our AI journey.</h1>
+        <p className="max-w-3xl text-muted">Explore team events, launches and demonstrations shaped by AI-Solutions.</p>
+      </section>
+
+      <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+        {galleryItems.map((item) => (
+          <div key={item.id} className="card-glass flex h-56 flex-col items-center justify-center gap-4 p-6 text-center shadow-glow">
+            <div className="text-5xl">{item.emoji}</div>
+            <p className="text-lg font-semibold text-white">{item.title}</p>
+            <p className="text-sm text-muted">Placeholder visual with gradient style.</p>
+          </div>
+        ))}
+      </div>
+
+      <section className="grid gap-8 lg:grid-cols-[1.1fr_0.9fr]">
+        <div className="card-glass p-8 shadow-glow">
+          <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Upcoming events</p>
+          <h2 className="mt-3 text-3xl font-semibold text-white">Meet our team at the next Sunderland AI events.</h2>
+          <div className="mt-8 space-y-4">
+            {events.upcoming.map((event) => (
+              <div key={event.title} className="rounded-3xl border border-white/10 bg-[#08112c] p-6">
+                <p className="text-sm text-gold">{event.date}</p>
+                <h3 className="mt-2 text-xl font-semibold text-white">{event.title}</h3>
+                <p className="mt-3 text-muted">{event.location}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-6">
+          <p className="text-sm uppercase tracking-[0.32em] text-gold">Past events</p>
+          <div className="space-y-5 rounded-[2rem] border border-white/10 bg-glass p-6 shadow-glow">
+            {events.past.map((event) => (
+              <div key={event.title} className="flex gap-4 rounded-3xl border border-white/10 bg-[#09122f] p-5">
+                <div className="min-w-[4rem] text-sm text-cyan-300">{event.date}</div>
+                <div>
+                  <h3 className="font-semibold text-white">{event.title}</h3>
+                  <p className="mt-2 text-sm text-muted">{event.note}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/contact/page.js <<'EOF'
+'use client';
+
+import { useState } from 'react';
+import { submitEnquiry } from '../../lib/api';
+
+const countries = ['United Kingdom', 'United States', 'Germany', 'France', 'Netherlands', 'Australia'];
+const roles = ['CTO', 'Operations Manager', 'Business Owner', 'Product Lead', 'Data Lead', 'Other'];
+
+export default function ContactPage() {
+  const [form, setForm] = useState({
+    name: '',
+    email: '',
+    phone: '',
+    company: '',
+    country: 'United Kingdom',
+    job_title: 'CTO',
+    job_details: ''
+  });
+  const [status, setStatus] = useState('');
+  const [success, setSuccess] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  const handleChange = (event) => {
+    const { name, value } = event.target;
+    setForm((current) => ({ ...current, [name]: value }));
+  };
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setStatus('');
+    setSuccess(false);
+
+    if (!form.name || !form.email || !form.phone || !form.company || !form.job_details) {
+      setStatus('Please complete every field before submitting.');
+      return;
+    }
+
+    if (!form.email.includes('@')) {
+      setStatus('Please provide a valid email address.');
+      return;
+    }
+
+    setLoading(true);
+    const response = await submitEnquiry(form);
+
+    if (response.enquiry) {
+      setSuccess(true);
+      setStatus('Thanks! Your enquiry has been sent successfully.');
+      setForm({ name: '', email: '', phone: '', company: '', country: 'United Kingdom', job_title: 'CTO', job_details: '' });
+    } else {
+      setStatus(response.error || 'Submission failed. Please try again later.');
+    }
+
+    setLoading(false);
+  };
+
+  return (
+    <div className="space-y-16 px-6 py-10 lg:px-12">
+      <section className="space-y-4">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Contact</p>
+        <h1 className="text-4xl font-semibold text-white">Talk to AI-Solutions about your next project.</h1>
+        <p className="max-w-3xl text-muted">Share your challenge and we’ll deliver a production-ready quote with the right AI solution for your business.</p>
+      </section>
+
+      <div className="grid gap-8 lg:grid-cols-[0.9fr_1.1fr]">
+        <div className="card-glass p-8 shadow-glow">
+          <p className="text-sm uppercase tracking-[0.32em] text-gold">Speak with our team</p>
+          <h2 className="mt-4 text-3xl font-semibold text-white">AI-powered solutions for Sunderland businesses.</h2>
+          <p className="mt-6 text-muted">We specialise in AI assistants, automation, data intelligence, NLP systems and cloud AI integration for operations teams and technology leaders.</p>
+          <div className="mt-8 space-y-4 text-sm leading-7 text-slate-200">
+            <div>
+              <p className="font-semibold text-white">Location</p>
+              <p>Sunderland, United Kingdom</p>
+            </div>
+            <div>
+              <p className="font-semibold text-white">Approach</p>
+              <p>Discovery, prototype, delivery and support with clear milestones and secure deployment.</p>
+            </div>
+            <div>
+              <p className="font-semibold text-white">Audience</p>
+              <p>Designed for business owners, CTOs and operations managers seeking measurable AI outcomes.</p>
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="card-glass p-8 shadow-glow">
+          <div className="grid gap-5">
+            <div>
+              <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Full Name</label>
+              <input name="name" value={form.name} onChange={handleChange} className="input-frost" placeholder="Your full name" />
+            </div>
+            <div>
+              <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Email</label>
+              <input name="email" type="email" value={form.email} onChange={handleChange} className="input-frost" placeholder="name@example.com" />
+            </div>
+            <div>
+              <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Phone</label>
+              <input name="phone" value={form.phone} onChange={handleChange} className="input-frost" placeholder="+44 1234 567890" />
+            </div>
+            <div>
+              <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Company</label>
+              <input name="company" value={form.company} onChange={handleChange} className="input-frost" placeholder="Company name" />
+            </div>
+            <div className="grid gap-5 md:grid-cols-2">
+              <div>
+                <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Country</label>
+                <select name="country" value={form.country} onChange={handleChange} className="input-frost">
+                  {countries.map((country) => (
+                    <option key={country}>{country}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Job Title</label>
+                <select name="job_title" value={form.job_title} onChange={handleChange} className="input-frost">
+                  {roles.map((role) => (
+                    <option key={role}>{role}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div>
+              <label className="mb-2 block text-sm font-semibold uppercase tracking-[0.2em] text-muted">Job Details</label>
+              <textarea name="job_details" value={form.job_details} onChange={handleChange} className="input-frost" placeholder="Describe the opportunity or challenge" />
+            </div>
+            {status ? (
+              <div className={`rounded-3xl p-4 text-sm ${success ? 'bg-emerald-500/10 text-emerald-200' : 'bg-rose-500/10 text-rose-200'}`}>
+                {status}
+              </div>
+            ) : null}
+            <button type="submit" disabled={loading} className="btn-primary rounded-full px-6 py-3 text-sm font-semibold text-slate-950">
+              {loading ? 'Sending...' : 'Submit enquiry'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/admin/login/page.js <<'EOF'
+'use client';
+
+import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { loginAdmin } from '../../../lib/api';
+
+export default function AdminLoginPage() {
+  const router = useRouter();
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleSubmit = async (event) => {
+    event.preventDefault();
+    setError('');
+    setLoading(true);
+
+    const response = await loginAdmin(username, password);
+    if (response.token) {
+      window.localStorage.setItem('ai_admin_token', response.token);
+      router.push('/admin/dashboard');
+    } else {
+      setError(response.error || 'Unable to sign in.');
+    }
+
+    setLoading(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090a14] px-6 py-10 text-white sm:px-12">
+      <div className="mx-auto max-w-2xl rounded-[2rem] border border-white/10 bg-glass p-10 shadow-glow">
+        <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Admin access</p>
+        <h1 className="mt-4 text-4xl font-semibold">Dashboard sign in</h1>
+        <p className="mt-3 text-muted">Use your admin credentials to manage enquiries securely.</p>
+
+        <form onSubmit={handleSubmit} className="mt-10 space-y-6">
+          <div>
+            <label className="mb-2 block text-sm uppercase tracking-[0.2em] text-muted">Username</label>
+            <input value={username} onChange={(e) => setUsername(e.target.value)} className="input-frost" placeholder="admin" />
+          </div>
+          <div>
+            <label className="mb-2 block text-sm uppercase tracking-[0.2em] text-muted">Password</label>
+            <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} className="input-frost" placeholder="••••••••" />
+          </div>
+          {error ? <div className="rounded-3xl bg-rose-500/10 p-4 text-sm text-rose-200">{error}</div> : null}
+          <button type="submit" disabled={loading} className="btn-primary rounded-full px-6 py-3 text-sm font-semibold text-slate-950">
+            {loading ? 'Signing in...' : 'Sign in'}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}
+EOF
+cat > frontend/src/app/admin/dashboard/page.js <<'EOF'
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import { fetchEnquiries, updateEnquiryStatus, deleteEnquiry } from '../../../lib/api';
+
+const statusButtons = ['new', 'in-progress', 'resolved', 'archived'];
+
+export default function AdminDashboardPage() {
+  const [token, setToken] = useState('');
+  const [enquiries, setEnquiries] = useState([]);
+  const [page, setPage] = useState(1);
+  const [filter, setFilter] = useState('');
+  const [selected, setSelected] = useState(null);
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const stored = window.localStorage.getItem('ai_admin_token');
+    if (!stored) {
+      window.location.href = '/admin/login';
+      return;
+    }
+    setToken(stored);
+  }, []);
+
+  useEffect(() => {
+    if (!token) return;
+    setLoading(true);
+    fetchEnquiries(token, page, filter).then((data) => {
+      if (data.error) {
+        setError(data.error);
+        if (data.error === 'Unauthorized' || data.error === 'Invalid or expired token') {
+          window.localStorage.removeItem('ai_admin_token');
+          window.location.href = '/admin/login';
+          return;
+        }
+      } else {
+        setEnquiries(data.items || []);
+      }
+      setLoading(false);
+    });
+  }, [token, page, filter]);
+
+  const activeCount = useMemo(() => enquiries.filter((item) => item.status === 'new').length, [enquiries]);
+
+  const handleStatusUpdate = async (id, status) => {
+    const response = await updateEnquiryStatus(id, status, token);
+    if (response.error) {
+      setError(response.error);
+      return;
+    }
+    setEnquiries((items) => items.map((item) => (item.id === id ? { ...item, status } : item)));
+    if (selected && selected.id === id) setSelected((prev) => ({ ...prev, status }));
+  };
+
+  const handleDelete = async (id) => {
+    if (!window.confirm('Delete this enquiry permanently?')) return;
+    const response = await deleteEnquiry(id, token);
+    if (response.error) {
+      setError(response.error);
+      return;
+    }
+    setEnquiries((items) => items.filter((item) => item.id !== id));
+    if (selected && selected.id === id) setSelected(null);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#090a14] px-6 py-10 text-white sm:px-12">
+      <div className="mx-auto grid max-w-7xl gap-8 lg:grid-cols-[0.95fr_0.7fr]">
+        <div className="space-y-6">
+          <div className="rounded-[2rem] border border-white/10 bg-glass p-8 shadow-glow">
+            <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+              <div>
+                <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Admin dashboard</p>
+                <h1 className="mt-3 text-4xl font-semibold">Manage enquiries</h1>
+              </div>
+              <button onClick={() => { window.localStorage.removeItem('ai_admin_token'); window.location.href = '/admin/login'; }} className="rounded-full border border-white/10 bg-white/5 px-5 py-3 text-sm text-white">
+                Sign out
+              </button>
+            </div>
+            <div className="mt-8 grid gap-4 sm:grid-cols-3">
+              <div className="rounded-3xl border border-white/10 bg-[#08112c] p-5">
+                <p className="text-sm uppercase tracking-[0.28em] text-muted">Enquiries</p>
+                <p className="mt-3 text-3xl font-semibold text-white">{enquiries.length}</p>
+              </div>
+              <div className="rounded-3xl border border-white/10 bg-[#08112c] p-5">
+                <p className="text-sm uppercase tracking-[0.28em] text-muted">New</p>
+                <p className="mt-3 text-3xl font-semibold text-white">{activeCount}</p>
+              </div>
+              <div className="rounded-3xl border border-white/10 bg-[#08112c] p-5">
+                <p className="text-sm uppercase tracking-[0.28em] text-muted">Current page</p>
+                <p className="mt-3 text-3xl font-semibold text-white">{page}</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-[2rem] border border-white/10 bg-glass p-6 shadow-glow">
+            <div className="flex flex-wrap items-center gap-3">
+              {['', 'new', 'in-progress', 'resolved', 'archived'].map((status) => (
+                <button
+                  key={status}
+                  onClick={() => { setFilter(status); setPage(1); }}
+                  className={`rounded-full px-4 py-2 text-sm font-semibold ${filter === status ? 'bg-gradient-to-r from-brand to-cyan text-slate-950' : 'bg-white/5 text-white'}`}>
+                  {status === '' ? 'All' : status.replace('-', ' ').toUpperCase()}
+                </button>
+              ))}
+            </div>
+            {error ? <div className="mt-4 rounded-3xl bg-rose-500/10 p-4 text-sm text-rose-200">{error}</div> : null}
+            <div className="mt-6 space-y-4">
+              {loading ? (
+                <div className="rounded-3xl bg-white/5 p-6 text-center text-white/70">Loading enquiries...</div>
+              ) : enquiries.length === 0 ? (
+                <div className="rounded-3xl bg-white/5 p-6 text-center text-muted">No enquiries found.</div>
+              ) : (
+                enquiries.map((enquiry) => (
+                  <button
+                    key={enquiry.id}
+                    onClick={() => setSelected(enquiry)}
+                    className="w-full rounded-3xl border border-white/10 bg-[#08112c] p-5 text-left transition hover:border-cyan-400/40"
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <p className="font-semibold text-white">{enquiry.name}</p>
+                        <p className="text-sm text-muted">{enquiry.company} • {enquiry.country}</p>
+                      </div>
+                      <span className="rounded-full bg-white/5 px-3 py-1 text-xs text-cyan-300">{enquiry.status}</span>
+                    </div>
+                    <p className="mt-4 text-sm leading-6 text-slate-200">{enquiry.job_details.slice(0, 90)}{enquiry.job_details.length > 90 ? '…' : ''}</p>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="mt-6 flex items-center justify-between gap-4">
+              <button disabled={page <= 1} onClick={() => setPage((current) => Math.max(current - 1, 1))} className="btn-secondary rounded-full px-4 py-2">
+                Previous
+              </button>
+              <button onClick={() => setPage((current) => current + 1)} className="btn-secondary rounded-full px-4 py-2">
+                Next
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-6">
+          <div className="rounded-[2rem] border border-white/10 bg-glass p-8 shadow-glow">
+            <p className="text-sm uppercase tracking-[0.32em] text-cyan-300">Details</p>
+            {selected ? (
+              <div className="mt-6 space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="rounded-3xl bg-[#08112c] p-5">
+                    <p className="text-sm text-muted">Name</p>
+                    <p className="mt-2 font-semibold text-white">{selected.name}</p>
+                  </div>
+                  <div className="rounded-3xl bg-[#08112c] p-5">
+                    <p className="text-sm text-muted">Email</p>
+                    <p className="mt-2 font-semibold text-white">{selected.email}</p>
+                  </div>
+                </div>
+                <div className="rounded-3xl bg-[#08112c] p-5">
+                  <p className="text-sm text-muted">Company</p>
+                  <p className="mt-2 font-semibold text-white">{selected.company}</p>
+                </div>
+                <div className="rounded-3xl bg-[#08112c] p-5">
+                  <p className="text-sm text-muted">Job title</p>
+                  <p className="mt-2 font-semibold text-white">{selected.job_title}</p>
+                </div>
+                <div className="rounded-3xl bg-[#08112c] p-5">
+                  <p className="text-sm text-muted">Details</p>
+                  <p className="mt-2 text-sm leading-7 text-slate-200">{selected.job_details}</p>
+                </div>
+                <div className="flex flex-wrap gap-3">
+                  {statusButtons.map((statusValue) => (
+                    <button key={statusValue} onClick={() => handleStatusUpdate(selected.id, statusValue)} className="rounded-full bg-white/5 px-4 py-2 text-sm text-white hover:bg-white/10">
+                      {statusValue.replace('-', ' ')}
+                    </button>
+                  ))}
+                </div>
+                <button onClick={() => handleDelete(selected.id)} className="rounded-full bg-rose-500/10 px-4 py-2 text-sm text-rose-200 hover:bg-rose-500/20">
+                  Delete enquiry
+                </button>
+              </div>
+            ) : (
+              <div className="rounded-3xl bg-[#08112c] p-6 text-muted">Select an enquiry to view full details and update status.</div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+EOF
+cat > ai-solutions.code-workspace <<'EOF'
+{
+  "folders": [
+    { "path": "." }
+  ],
+  "settings": {
+    "files.exclude": {
+      "**/.next": true,
+      "**/node_modules": true
+    },
+    "typescript.disableAutomaticTypeAcquisition": true
+  }
+}
+EOF
+cat > .gitignore <<'EOF'
+node_modules/
+frontend/node_modules/
+backend/node_modules/
+.next/
+dist/
+.env
+frontend/.env.local
+backend/.env
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+EOF
+cat > README.md <<'EOF'
+# AI-Solutions
+
+A complete production-ready full stack web application for AI-Solutions, a Sunderland-based AI software startup.
+
+## Setup
+
+### Backend
+1. Navigate to the backend folder:
+   - `cd backend`
+2. Install dependencies:
+   - `npm install`
+3. Create and seed the database:
+   - `npm run setup`
+4. Start the backend server:
+   - `npm run dev`
+
+### Frontend
+1. Navigate to the frontend folder:
+   - `cd frontend`
+2. Install dependencies:
+   - `npm install`
+3. Start the frontend app:
+   - `npm run dev`
+
+### Admin
+- Admin login page: `/admin/login`
+- Default admin credentials:
+  - username: `admin`
+  - password: `Admin@123`
+
+## Backend API
+- `POST /api/auth/login`
+- `POST /api/enquiries`
+- `GET /api/enquiries` (admin JWT required)
+- `PATCH /api/enquiries/:id/status` (admin JWT required)
+- `DELETE /api/enquiries/:id` (admin JWT required)
+- `GET /api/health`
+
+## Tech stack
+- Frontend: Next.js 14, React, Tailwind CSS
+- Backend: Node.js, Express.js, PostgreSQL
+- Auth: JWT, bcrypt
+
+## Environment
+- Frontend expects backend at `http://localhost:4000`
+- Backend CORS allows `http://localhost:3000`
+EOF

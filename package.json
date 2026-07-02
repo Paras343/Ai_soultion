@@ -1,0 +1,18 @@
+{
+  "name": "ai-solutions",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "concurrently \"npm run frontend\" \"npm run backend\"",
+    "frontend": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build",
+    "start": "npm --prefix frontend run start",
+    "lint": "npm --prefix frontend run lint",
+    "backend": "npm --prefix backend run dev",
+    "backend:start": "npm --prefix backend run start",
+    "backend:init-db": "npm --prefix backend run init-db"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}
